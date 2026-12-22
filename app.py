@@ -1,3 +1,4 @@
+import html
 import io
 import math
 from datetime import datetime, timedelta, timezone
@@ -41,8 +42,21 @@ ALL_SETUPS = [
 ]
 
 
+def render_banner(bg_rgba: str, border_hex: str, title: str, lines: list[str] | None = None):
+    body = "".join(
+        f"<div style='margin-top:4px;font-size:0.95rem;'>• {html.escape(str(ln))}</div>"
+        for ln in (lines or [])
+    )
+    st.markdown(
+        f"<div style='background:{bg_rgba};border-left:5px solid {border_hex};"
+        f"padding:12px 16px;border-radius:6px;margin:6px 0 10px 0;'>"
+        f"<div style='font-weight:700;font-size:1.05rem;'>{html.escape(title)}</div>{body}</div>",
+        unsafe_allow_html=True,
+    )
+
+
 def get_session_bounds_bkk(d) -> tuple[int, int, int, int, int]:
-    """คืนค่าน่าทีจากเที่ยงคืน (เวลาไทย): asian_start, lon_open, lon_end, ny_open, ny_end"""
+    """คืนค่านาทีจากเที่ยงคืน (เวลาไทย): asian_start, lon_open, lon_end, ny_open, ny_end"""
     asian_start = 6 * 60
     lon_open_dt = datetime(d.year, d.month, d.day, 7, 0, tzinfo=LON_TZ).astimezone(BKK_TZ)
     lon_end_dt = datetime(d.year, d.month, d.day, 10, 0, tzinfo=LON_TZ).astimezone(BKK_TZ)
@@ -72,7 +86,6 @@ def describe_session(ts_bkk: datetime) -> tuple[str, tuple[int, int, int, int, i
 
 
 def to_epoch_sec(ts_index: pd.DatetimeIndex) -> np.ndarray:
-    """แปลง DatetimeIndex เป็นวินาที Unix (รองรับ pandas ทุกเวอร์ชันและ unit ns/us/s)"""
     idx_utc = ts_index.tz_localize("UTC") if ts_index.tz is None else ts_index.tz_convert("UTC")
     epoch = pd.Timestamp("1970-01-01", tz="UTC")
     return ((idx_utc - epoch) // pd.Timedelta(seconds=1)).to_numpy(dtype=np.int64)
@@ -170,7 +183,6 @@ def load_ohlc(ticker: str, period: str, interval: str) -> pd.DataFrame:
 
 
 def compute_htf_bias_from_ltf(ltf_bkk: pd.DataFrame, ema_f: int = 20, ema_s: int = 50) -> pd.DataFrame:
-    """กรณีใช้ MT5 CSV: Resample แท่งเป็น H1 เพื่อคำนวณ Bias จากราคา Spot จริง"""
     h1 = (
         ltf_bkk.resample("1h")
         .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
@@ -178,8 +190,7 @@ def compute_htf_bias_from_ltf(ltf_bkk: pd.DataFrame, ema_f: int = 20, ema_s: int
     )
     ef = h1["Close"].ewm(span=ema_f, adjust=False).mean()
     es = h1["Close"].ewm(span=ema_s, adjust=False).mean()
-    bias = np.where(ef > es, "BULL", np.where(ef < es, "BEAR", "NEUTRAL"))
-    h1["Bias"] = bias
+    h1["Bias"] = np.where(ef > es, "BULL", np.where(ef < es, "BEAR", "NEUTRAL"))
     return h1
 
 
@@ -197,7 +208,6 @@ def build_intraday_signals(
     enabled_setups: list[str],
     min_atr_usd: float = 0.8,
 ) -> pd.DataFrame:
-    """คำนวณ Session Levels + Indicators + สัญญาณทั้ง 3 Setup แบบไม่ใช้ข้อมูลอนาคต"""
     d = ltf_bkk[["Open", "High", "Low", "Close"]].copy().sort_index()
     if d.index.tz is None:
         d.index = d.index.tz_localize("UTC").tz_convert(BKK_TZ)
@@ -215,12 +225,10 @@ def build_intraday_signals(
     d["EMA_Fast"] = close.ewm(span=ema_fast_n, adjust=False).mean()
     d["EMA_Slow"] = close.ewm(span=ema_slow_n, adjust=False).mean()
 
-    # แมป H1 Bias ที่ปิดแท่งแล้วเท่านั้น (+1 ชั่วโมงก่อน merge_asof backward)
     bar_sec = tf_minutes * 60
     ltf_close_sec = to_epoch_sec(d.index) + bar_sec
     if htf_bias_df is not None and not htf_bias_df.empty and "Bias" in htf_bias_df.columns:
-        htf_idx = htf_bias_df.index
-        htf_avail_sec = to_epoch_sec(htf_idx) + 3600
+        htf_avail_sec = to_epoch_sec(htf_bias_df.index) + 3600
         bias_map = pd.DataFrame(
             {"avail_sec": htf_avail_sec, "H1_Bias": htf_bias_df["Bias"].astype(str).str.upper().to_numpy()}
         ).sort_values("avail_sec")
@@ -244,7 +252,6 @@ def build_intraday_signals(
 
     idx_dates = d.index.date
     idx_mins = (d.index.hour * 60 + d.index.minute).to_numpy()
-
     bounds_cache = {dt: get_session_bounds_bkk(dt) for dt in pd.unique(idx_dates)}
 
     asian_high_arr = np.full(n, np.nan)
@@ -253,28 +260,19 @@ def build_intraday_signals(
     preny_low_arr = np.full(n, np.nan)
     session_arr = np.empty(n, dtype=object)
 
-    # ตัวแปรสถานะ Setup รายแท่ง
     sig_setup = np.full(n, "", dtype=object)
     sig_side = np.full(n, "", dtype=object)
     sig_sl_dist = np.full(n, np.nan)
     sig_tp_dist = np.full(n, np.nan)
     sig_reason = np.full(n, "", dtype=object)
 
-    # Scorecard สำหรับแท่งล่าสุด (เก็บแยกครบทั้ง 3 Setup)
-    s1_side = np.full(n, "", dtype=object)
-    s1_sl = np.full(n, np.nan)
-    s1_msg = np.full(n, "", dtype=object)
-    s2_side = np.full(n, "", dtype=object)
-    s2_sl = np.full(n, np.nan)
-    s2_msg = np.full(n, "", dtype=object)
-    s3_side = np.full(n, "", dtype=object)
-    s3_sl = np.full(n, np.nan)
-    s3_msg = np.full(n, "", dtype=object)
+    s1_side, s1_sl, s1_msg = np.full(n, "", dtype=object), np.full(n, np.nan), np.full(n, "", dtype=object)
+    s2_side, s2_sl, s2_msg = np.full(n, "", dtype=object), np.full(n, np.nan), np.full(n, "", dtype=object)
+    s3_side, s3_sl, s3_msg = np.full(n, "", dtype=object), np.full(n, np.nan), np.full(n, "", dtype=object)
 
     cur_date = None
     a_hi, a_lo, a_cnt = np.nan, np.nan, 0
     pn_hi, pn_lo, pn_cnt = np.nan, np.nan, 0
-
     use_struct_sl = sl_mode.startswith("Structure")
 
     for i in range(n):
@@ -287,7 +285,6 @@ def build_intraday_signals(
             a_hi, a_lo, a_cnt = np.nan, np.nan, 0
             pn_hi, pn_lo, pn_cnt = np.nan, np.nan, 0
 
-        # สะสมกรอบเอเชีย (06:00 -> London Open)
         if a_start <= m < lon_o:
             a_hi = highs[i] if np.isnan(a_hi) else max(a_hi, highs[i])
             a_lo = lows[i] if np.isnan(a_lo) else min(a_lo, lows[i])
@@ -302,18 +299,15 @@ def build_intraday_signals(
         else:
             session_arr[i] = "Off-Session"
 
-        # สะสมกรอบ Pre-NY (06:00 -> NY Open)
         if a_start <= m < ny_o:
             pn_hi = highs[i] if np.isnan(pn_hi) else max(pn_hi, highs[i])
             pn_lo = lows[i] if np.isnan(pn_lo) else min(pn_lo, lows[i])
             pn_cnt += 1
 
         if m >= lon_o and a_cnt >= 4:
-            asian_high_arr[i] = a_hi
-            asian_low_arr[i] = a_lo
+            asian_high_arr[i], asian_low_arr[i] = a_hi, a_lo
         if m >= ny_o and pn_cnt >= 8:
-            preny_high_arr[i] = pn_hi
-            preny_low_arr[i] = pn_lo
+            preny_high_arr[i], preny_low_arr[i] = pn_hi, pn_lo
 
         if i < max(6, ema_slow_n // 2) or np.isnan(atrs[i]) or atrs[i] < min_atr_usd:
             continue
@@ -323,7 +317,7 @@ def build_intraday_signals(
         pc = closes[i - 1]
         hb = h1_biases[i]
 
-        # --- Setup 1: Asian Range Breakout ---
+        # Setup 1: Asian Range Breakout
         if lon_o <= m < lon_e and not np.isnan(asian_high_arr[i]):
             ah, al = asian_high_arr[i], asian_low_arr[i]
             break_up = (pc <= ah and c > ah and c > o) or (l <= ah + 0.25 * atr and c > ah and c > o and pc > ah)
@@ -332,14 +326,12 @@ def build_intraday_signals(
             if break_up and (not require_h1_bias or hb == "BULL"):
                 swing_lo = float(np.min(lows[max(0, i - 2) : i + 1]))
                 raw_sl = (c - swing_lo + 0.3 * atr) if use_struct_sl else (sl_mult * atr)
-                s1_side[i] = "BUY"
-                s1_sl[i] = max(raw_sl, 0.8 * atr)
+                s1_side[i], s1_sl[i] = "BUY", max(raw_sl, 0.8 * atr)
                 s1_msg[i] = f"ปิดทะลุ/ยืนเหนือ Asian High ({ah:.2f})"
             elif break_dn and (not require_h1_bias or hb == "BEAR"):
                 swing_hi = float(np.max(highs[max(0, i - 2) : i + 1]))
                 raw_sl = (swing_hi - c + 0.3 * atr) if use_struct_sl else (sl_mult * atr)
-                s1_side[i] = "SELL"
-                s1_sl[i] = max(raw_sl, 0.8 * atr)
+                s1_side[i], s1_sl[i] = "SELL", max(raw_sl, 0.8 * atr)
                 s1_msg[i] = f"ปิดหลุด/ยืนใต้ Asian Low ({al:.2f})"
             elif break_up or break_dn:
                 s1_msg[i] = f"ทะลุกรอบแต่สวน H1 Bias ({hb})"
@@ -348,7 +340,7 @@ def build_intraday_signals(
         else:
             s1_msg[i] = f"นอกหน้าต่างเวลา ({fmt_min(lon_o)}–{fmt_min(lon_e)})"
 
-        # --- Setup 2: NY Liquidity Sweep + MSS ---
+        # Setup 2: NY Liquidity Sweep + MSS
         if ny_o <= m < ny_e and not np.isnan(preny_high_arr[i]) and i >= 5:
             ph, pl = preny_high_arr[i], preny_low_arr[i]
             recent_hi = float(np.max(highs[i - 2 : i + 1]))
@@ -361,13 +353,11 @@ def build_intraday_signals(
 
             if bull_sweep and (not require_h1_bias or hb == "BULL"):
                 raw_sl = (c - recent_lo + 0.3 * atr) if use_struct_sl else (sl_mult * atr)
-                s2_side[i] = "BUY"
-                s2_sl[i] = max(raw_sl, 0.8 * atr)
+                s2_side[i], s2_sl[i] = "BUY", max(raw_sl, 0.8 * atr)
                 s2_msg[i] = f"กวาด Pre-NY Low ({pl:.2f}) แล้ว MSS ขึ้น"
             elif bear_sweep and (not require_h1_bias or hb == "BEAR"):
                 raw_sl = (recent_hi - c + 0.3 * atr) if use_struct_sl else (sl_mult * atr)
-                s2_side[i] = "SELL"
-                s2_sl[i] = max(raw_sl, 0.8 * atr)
+                s2_side[i], s2_sl[i] = "SELL", max(raw_sl, 0.8 * atr)
                 s2_msg[i] = f"กวาด Pre-NY High ({ph:.2f}) แล้ว MSS ลง"
             elif bull_sweep or bear_sweep:
                 s2_msg[i] = f"เกิด Sweep+MSS แต่สวน H1 Bias ({hb})"
@@ -376,7 +366,7 @@ def build_intraday_signals(
         else:
             s2_msg[i] = f"นอกหน้าต่างเวลา ({fmt_min(ny_o)}–{fmt_min(ny_e)})"
 
-        # --- Setup 3: Trend Pullback (H1 Bias + EMA20/50) ---
+        # Setup 3: Trend Pullback (H1 Bias + EMA20/50)
         if lon_o <= m < ny_e:
             prev_l, prev_h = lows[i - 1], highs[i - 1]
             touch_buy = (min(l, prev_l) <= ef[i] + 0.15 * atr) and (min(l, prev_l) >= es[i] - 0.5 * atr)
@@ -385,50 +375,34 @@ def build_intraday_signals(
             if hb == "BULL" and ef[i] > es[i] and touch_buy and c > ef[i] and c > o:
                 swing_lo = float(np.min(lows[max(0, i - 2) : i + 1]))
                 raw_sl = (c - swing_lo + 0.3 * atr) if use_struct_sl else (sl_mult * atr)
-                s3_side[i] = "BUY"
-                s3_sl[i] = max(raw_sl, 0.8 * atr)
+                s3_side[i], s3_sl[i] = "BUY", max(raw_sl, 0.8 * atr)
                 s3_msg[i] = f"ย่อโซน EMA{ema_fast_n}–{ema_slow_n} แล้วดีดกลับตาม H1 BULL"
             elif hb == "BEAR" and ef[i] < es[i] and touch_sell and c < ef[i] and c < o:
                 swing_hi = float(np.max(highs[max(0, i - 2) : i + 1]))
                 raw_sl = (swing_hi - c + 0.3 * atr) if use_struct_sl else (sl_mult * atr)
-                s3_side[i] = "SELL"
-                s3_sl[i] = max(raw_sl, 0.8 * atr)
+                s3_side[i], s3_sl[i] = "SELL", max(raw_sl, 0.8 * atr)
                 s3_msg[i] = f"เด้งโซน EMA{ema_fast_n}–{ema_slow_n} แล้วปฏิเสธตาม H1 BEAR"
             else:
                 s3_msg[i] = f"รอราคาย่อ/เด้งเข้าโซน EMA ({hb})"
         else:
             s3_msg[i] = f"นอกหน้าต่างสภาพคล่อง ({fmt_min(lon_o)}–{fmt_min(ny_e)})"
 
-        # เลือกสัญญาณหลักตามลำดับความจำเพาะ
         if "NY Liquidity Sweep + MSS" in enabled_setups and s2_side[i]:
-            sig_setup[i] = "NY Liquidity Sweep + MSS"
-            sig_side[i] = s2_side[i]
-            sig_sl_dist[i] = s2_sl[i]
-            sig_tp_dist[i] = s2_sl[i] * target_rr
-            sig_reason[i] = s2_msg[i]
+            sig_setup[i], sig_side[i], sig_sl_dist[i] = "NY Liquidity Sweep + MSS", s2_side[i], s2_sl[i]
+            sig_tp_dist[i], sig_reason[i] = s2_sl[i] * target_rr, s2_msg[i]
         elif "Asian Range Breakout" in enabled_setups and s1_side[i]:
-            sig_setup[i] = "Asian Range Breakout"
-            sig_side[i] = s1_side[i]
-            sig_sl_dist[i] = s1_sl[i]
-            sig_tp_dist[i] = s1_sl[i] * target_rr
-            sig_reason[i] = s1_msg[i]
+            sig_setup[i], sig_side[i], sig_sl_dist[i] = "Asian Range Breakout", s1_side[i], s1_sl[i]
+            sig_tp_dist[i], sig_reason[i] = s1_sl[i] * target_rr, s1_msg[i]
         elif "Trend Pullback (H1+EMA)" in enabled_setups and s3_side[i]:
-            sig_setup[i] = "Trend Pullback (H1+EMA)"
-            sig_side[i] = s3_side[i]
-            sig_sl_dist[i] = s3_sl[i]
-            sig_tp_dist[i] = s3_sl[i] * target_rr
-            sig_reason[i] = s3_msg[i]
+            sig_setup[i], sig_side[i], sig_sl_dist[i] = "Trend Pullback (H1+EMA)", s3_side[i], s3_sl[i]
+            sig_tp_dist[i], sig_reason[i] = s3_sl[i] * target_rr, s3_msg[i]
 
     d["Session"] = session_arr
-    d["Asian_High"] = asian_high_arr
-    d["Asian_Low"] = asian_low_arr
-    d["PreNY_High"] = preny_high_arr
-    d["PreNY_Low"] = preny_low_arr
-    d["Setup"] = sig_setup
-    d["Side"] = sig_side
-    d["SL_Dist"] = sig_sl_dist
-    d["TP_Dist"] = sig_tp_dist
-    d["Reason"] = sig_reason
+    d["Asian_High"], d["Asian_Low"] = asian_high_arr, asian_low_arr
+    d["PreNY_High"], d["PreNY_Low"] = preny_high_arr, preny_low_arr
+    d["Setup"], d["Side"], d["SL_Dist"], d["TP_Dist"], d["Reason"] = (
+        sig_setup, sig_side, sig_sl_dist, sig_tp_dist, sig_reason
+    )
     d["S1_Side"], d["S1_SL"], d["S1_Msg"] = s1_side, s1_sl, s1_msg
     d["S2_Side"], d["S2_SL"], d["S2_Msg"] = s2_side, s2_sl, s2_msg
     d["S3_Side"], d["S3_SL"], d["S3_Msg"] = s3_side, s3_sl, s3_msg
@@ -450,7 +424,6 @@ def run_intraday_backtest(
     compound_equity: bool = True,
     atr_pct_cap: float = 95.0,
 ) -> tuple[pd.DataFrame, pd.Series, dict]:
-    """Backtest รายแท่งแบบ Conservative: เข้าที่ Open แท่งถัดไป, หากชนทั้ง SL/TP ในแท่งเดียวให้นับ SL ก่อน"""
     n = len(sig_df)
     if n < 20:
         return pd.DataFrame(), pd.Series(dtype=float), {"trades": 0, "skipped_risk": 0}
@@ -468,20 +441,14 @@ def run_intraday_backtest(
     dates = times.date
 
     equity = float(account_usd)
-    eq_points = [equity]
-    eq_times = [times[0]]
-    trades = []
-    daily_trades = {}
-    daily_pnl = {}
-    daily_consec_loss = {}
-    skipped_risk = 0
-    active_until = -1
+    eq_points, eq_times, trades = [equity], [times[0]], []
+    daily_trades, daily_pnl, daily_consec_loss = {}, {}, {}
+    skipped_risk, active_until = 0, -1
 
     for i in range(n - 1):
         if i <= active_until:
             continue
-        setup = setups[i]
-        side = sides[i]
+        setup, side = setups[i], sides[i]
         if not setup or not side or setup not in selected_setups:
             continue
         if not np.isnan(atr_pcts[i]) and atr_pcts[i] > atr_pct_cap:
@@ -497,38 +464,26 @@ def run_intraday_backtest(
         if daily_consec_loss.get(d_entry, 0) >= max_consec_losses:
             continue
 
-        sl_d = float(sl_dists[i])
-        tp_d = float(tp_dists[i])
+        sl_d, tp_d = float(sl_dists[i]), float(tp_dists[i])
         if np.isnan(sl_d) or sl_d <= 0 or np.isnan(tp_d) or tp_d <= 0:
             continue
 
-        target_risk = base_eq * (risk_pct / 100.0)
-        lot, *_ = calc_safe_lot(target_risk, sl_d, contract_mult, base_eq, max_risk_cap_pct, 1.0)
+        lot, *_ = calc_safe_lot(base_eq * (risk_pct / 100.0), sl_d, contract_mult, base_eq, max_risk_cap_pct, 1.0)
         if lot < 0.01:
             skipped_risk += 1
             continue
 
         entry_idx = i + 1
         entry_px = opens[entry_idx]
-        if side == "BUY":
-            sl_px = entry_px - sl_d
-            tp_px = entry_px + tp_d
-        else:
-            sl_px = entry_px + sl_d
-            tp_px = entry_px - tp_d
+        sl_px = entry_px - sl_d if side == "BUY" else entry_px + sl_d
+        tp_px = entry_px + tp_d if side == "BUY" else entry_px - tp_d
 
         exit_idx = min(entry_idx + max_hold_bars - 1, n - 1)
-        exit_px = closes[exit_idx]
-        outcome = "TIME"
+        exit_px, outcome = closes[exit_idx], "TIME"
 
         for j in range(entry_idx, min(entry_idx + max_hold_bars, n)):
-            if side == "BUY":
-                hit_sl = lows[j] <= sl_px
-                hit_tp = highs[j] >= tp_px
-            else:
-                hit_sl = highs[j] >= sl_px
-                hit_tp = lows[j] <= tp_px
-
+            hit_sl = (lows[j] <= sl_px) if side == "BUY" else (highs[j] >= sl_px)
+            hit_tp = (highs[j] >= tp_px) if side == "BUY" else (lows[j] <= tp_px)
             if hit_sl:
                 exit_idx, exit_px, outcome = j, sl_px, "SL"
                 break
@@ -549,7 +504,6 @@ def run_intraday_backtest(
 
         eq_points.append(equity)
         eq_times.append(times[exit_idx])
-
         trades.append(
             {
                 "Entry_Time_BKK": times[entry_idx].strftime("%Y-%m-%d %H:%M"),
@@ -585,7 +539,7 @@ def run_intraday_backtest(
         else:
             cur_streak = 0
 
-    stats = {
+    return tdf, eq_series, {
         "trades": len(tdf),
         "skipped_risk": skipped_risk,
         "net_pnl": float(tdf["PnL_USD"].sum()),
@@ -597,7 +551,6 @@ def run_intraday_backtest(
         "max_consec_loss": max_streak,
         "expectancy_usd": float(tdf["PnL_USD"].mean()),
     }
-    return tdf, eq_series, stats
 
 
 def get_today_journal_stats(today_str: str) -> tuple[int, float, int]:
@@ -610,11 +563,9 @@ def get_today_journal_stats(today_str: str) -> tuple[int, float, int]:
     sub = raw[raw["date"].astype(str) == today_str].copy()
     if sub.empty:
         return 0, 0.0, 0
-    cnt = len(sub)
-    pnl = float(sub["pnl_usd"].sum())
-    sub_desc = sub.sort_values("id", ascending=False)
+    cnt, pnl = len(sub), float(sub["pnl_usd"].sum())
     consec = 0
-    for v in sub_desc["pnl_usd"]:
+    for v in sub.sort_values("id", ascending=False)["pnl_usd"]:
         if float(v) < 0:
             consec += 1
         else:
@@ -633,7 +584,7 @@ with st.sidebar:
     broker_utc_offset = st.number_input("Broker Server UTC Offset (หน้าหนาว=2, หน้าร้อน=3)", -12, 14, 2)
 
     enabled_setups = st.multiselect("เปิดใช้งาน Setup", ALL_SETUPS, default=ALL_SETUPS)
-    sl_mode = st.selectbox("วิธีวาง SL", ["Structure (Swing/ไส้ + 0.3×ATR)", "ATR (ตามค่า Multiplier)"], index=0)
+    sl_mode = st.selectbox("วิธีวาง SL (สำหรับ Backtest)", ["Structure (Swing/ไส้ + 0.3×ATR)", "ATR (ตามค่า Multiplier)"], index=0)
     target_rr = st.slider("เป้าหมาย R:R (Day Trade)", 1.5, 4.0, 2.5, 0.25)
     require_h1_bias = st.checkbox("บังคับเทรดตามทิศ H1 Bias เท่านั้น", value=True)
     only_closed_bars = st.checkbox("ประเมินเฉพาะแท่งที่ปิดแล้ว (กันสัญญาณหลอก)", value=True)
@@ -643,7 +594,6 @@ with st.sidebar:
     ema_slow_n = st.slider("EMA Slow", 30, 100, 50)
     atr_win = st.slider("ATR Window", 7, 30, 14)
     sl_mult = st.slider("SL Mult (x ATR)", 0.8, 3.0, 1.5, 0.1)
-    tp_mult = st.slider("TP Mult (สำหรับ H1 Backtest)", 1.0, 5.0, 2.5, 0.25)
     htf_period = st.selectbox("ช่วงข้อมูล H1 Macro", ["1y", "2y", "6mo"], index=0)
     corr_win = st.slider("Rolling Corr Window (DXY)", 20, 120, 60)
     div_thresh = st.slider("Divergence Threshold (z)", 0.5, 2.5, 1.25, 0.25)
@@ -661,7 +611,7 @@ with st.sidebar:
         contract_mult = 1.0
     else:
         contract_mult = st.number_input("$/$1 move ต่อ 1.00 lot", min_value=0.01, value=10.0, step=1.0)
-    st.caption("บัญชี Cent บางโบรกตั้ง Contract Size ต่างกัน (1 oz vs 10 oz) ให้ตรวจหน้า Specification ใน MT5")
+    st.caption("บัญชี Cent บางโบรกตั้ง Contract Size ต่างกัน (1 oz vs 10 oz) ให้เช็กหน้า Specification ใน MT5")
 
     risk_pct = st.slider("เป้าความเสี่ยงต่อไม้ (%)", 0.5, 3.0, 1.5, 0.25)
     max_risk_cap_pct = st.slider("เพดานเสี่ยงสูงสุดที่ยอมได้ (%)", 1.0, 5.0, 2.5, 0.25)
@@ -689,7 +639,6 @@ now_bkk = datetime.now(BKK_TZ)
 today_str = now_bkk.strftime("%Y-%m-%d")
 live_session_lbl, today_bounds = describe_session(now_bkk)
 
-# โหลด H1 Macro (ใช้กับ analytics.py เดิม)
 gold_htf = load_ohlc("GC=F", htf_period, "1h")
 dxy_htf = load_ohlc("DX-Y.NYB", htf_period, "1h")
 
@@ -705,10 +654,8 @@ if df_htf.empty:
 htf_last = df_htf.iloc[-1]
 h1_atr_pct = float(htf_last["ATR_Pct"])
 h1_div_z = float(htf_last["Div_Z"])
-h1_corr = float(htf_last["Corr_DXY"])
 guard_mult, guard_reasons = risk_guard_multiplier(h1_atr_pct, h1_div_z, div_thresh)
 
-# โหลด LTF Execution (MT5 CSV หรือ GC=F Yahoo)
 use_mt5_csv = mt5_csv is not None
 if use_mt5_csv:
     try:
@@ -749,7 +696,6 @@ sig_df = build_intraday_signals(
     enabled_setups=enabled_setups if enabled_setups else ALL_SETUPS,
 )
 
-# ประเมินแท่งที่ปิดแล้วล่าสุด
 last_ts = sig_df.index[-1]
 is_forming = (not use_mt5_csv) and (timedelta(0) <= (now_bkk - last_ts) < bar_delta)
 eval_idx = len(sig_df) - 2 if (only_closed_bars and is_forming and len(sig_df) >= 2) else len(sig_df) - 1
@@ -758,7 +704,6 @@ eval_ts = sig_df.index[eval_idx]
 eval_close_ts = eval_ts + bar_delta
 lag_mins = max(0.0, (now_bkk - eval_close_ts).total_seconds() / 60.0)
 
-# คำนวณ XGBoost เฉพาะเมื่อเปิดใช้งานตัวกรอง (ประหยัด CPU บน Streamlit Cloud)
 meta_probs, meta_metrics, meta_error, last_meta_prob = None, {"samples": 0, "latest_prob": np.nan}, None, np.nan
 if use_meta_filter:
     try:
@@ -768,59 +713,90 @@ if use_meta_filter:
     except Exception as exc:
         meta_error = str(exc)
 
-# ดึงสถิติเทรดวันนี้จาก SQLite Journal เพื่อคุม Daily Guard
 today_cnt, today_pnl, today_consec = get_today_journal_stats(today_str)
 
 # แถบ KPI ด้านบน
-a_start, lon_o, lon_e, ny_o, ny_e = today_bounds
 st.caption(
     f"เวลาไทยตอนนี้: **{now_bkk.strftime('%Y-%m-%d %H:%M')}** | Session: **{live_session_lbl}** | "
-    f"แหล่งข้อมูล LTF: `{ltf_source_label}` | แท่งที่ประเมิน: `{eval_ts.strftime('%m-%d %H:%M')}` (ดีเลย์ ~{lag_mins:.0f} นาที)"
+    f"แหล่งแท่งเทียน: `{ltf_source_label}` | แท่งที่ประเมิน: `{eval_ts.strftime('%m-%d %H:%M')}` (ดีเลย์ ~{lag_mins:.0f} นาที)"
 )
 
 k1, k2, k3, k4, k5, k6 = st.columns(6)
-k1.metric("ราคาปิดแท่งล่าสุด", f"{float(ev['Close']):,.2f}")
-k2.metric(f"LTF ATR ({ltf_interval})", f"${float(ev['ATR']):,.2f}")
+k1.metric("ราคาปิดแท่ง (LTF)", f"{float(ev['Close']):,.2f}")
+k2.metric(f"ATR แอป ({ltf_interval})", f"${float(ev['ATR']):,.2f}")
 k3.metric("H1 Bias", str(ev["H1_Bias"]))
 k4.metric("H1 Div Z", "N/A" if np.isnan(h1_div_z) else f"{h1_div_z:+.2f}")
 k5.metric("เทรดวันนี้", f"{today_cnt}/{max_trades_day}", f"${today_pnl:+.2f}", delta_color="off")
 k6.metric("Guard Mult", f"{guard_mult:.2f}x", f"H1 ATR Pct {h1_atr_pct:.0f}%", delta_color="off")
 
-# แถบคำนวณจุดเข้า/ออก (Auto vs Manual)
-st.subheader("🎯 Day Trade Execution Desk ($500)")
-ex1, ex2, ex3 = st.columns([1.4, 1.5, 1.1])
-with ex1:
+# =========================
+# HYBRID EXECUTION DESK
+# (แท่งเทียนจากแอปบอกฝั่ง + ราคา/ATR จากโบรกคำนวณ SL/TP/Lot)
+# =========================
+st.subheader("🎯 Day Trade Execution Desk (Hybrid: สัญญาณจากแอป + ราคา/ATR โบรก)")
+
+auto_side = str(ev["Side"])
+auto_setup = str(ev["Setup"])
+h1_dir = str(ev["H1_Bias"]).upper()
+lean_txt = "BUY (ขาขึ้น)" if h1_dir == "BULL" else ("SELL (ขาลง)" if h1_dir == "BEAR" else "NEUTRAL (ยังไม่มีเทรนด์ชัด)")
+
+if auto_side:
+    st.info(f"🧭 คำแนะนำจากแท่งเทียนในแอปตอนนี้: **{auto_side}** ({auto_setup}) | H1 Bias: **{lean_txt}**")
+else:
+    st.info(f"🧭 คำแนะนำจากแท่งเทียนในแอปตอนนี้: **WAIT (รอแท่งยืนยัน)** | แนวโน้มหลัก H1 Bias: **{lean_txt}**")
+
+# ช่องกรอกค่าสดจากโบรก MT5 อยู่ด้านหน้าเสมอ ไม่ซ่อนตามโหมด
+default_app_atr = float(ev["ATR"]) if (not np.isnan(ev["ATR"]) and ev["ATR"] > 0) else 4.00
+bx1, bx2, bx3, bx4 = st.columns([1.25, 1.2, 1.25, 1.1])
+with bx1:
     spot_entry = st.number_input(
-        "ราคา Entry / Spot XAUUSD ล่าสุดจาก MT5",
+        "ราคา Spot จากโบรก MT5",
         min_value=0.01,
         value=max(round(float(ev["Close"]), 2), 0.01),
         step=0.10,
         format="%.2f",
+        key="hybrid_spot",
     )
-with ex2:
-    exec_mode = st.selectbox(
-        "โหมดจุดเข้า",
-        ["สัญญาณอัตโนมัติจากแท่ง LTF", "กรอกเช็กมือ (เลือกฝั่ง + กรอก ATR จาก MT5)"],
+with bx2:
+    mt5_atr = st.number_input(
+        "ATR บนกราฟ MT5 ($/oz)",
+        min_value=0.20,
+        value=max(round(default_app_atr, 2), 0.20),
+        step=0.10,
+        format="%.2f",
+        key="hybrid_atr",
+    )
+with bx3:
+    side_choice = st.selectbox(
+        "ฝั่งที่จะใช้คำนวณ",
+        ["ตามสัญญาณระบบ (แนะนำ)", "เช็กฝั่งเอง: BUY", "เช็กฝั่งเอง: SELL"],
         index=0,
+        key="hybrid_side_choice",
     )
-with ex3:
-    confirm_spot = st.checkbox("ยืนยันราคา Spot จาก MT5 แล้ว", value=False)
-    st.caption(f"Basis (Spot − LTF): `{spot_entry - float(ev['Close']):+.2f}`")
+with bx4:
+    use_broker_atr = st.checkbox("ใช้ ATR จากโบรก MT5", value=True, key="hybrid_use_atr")
+    confirm_spot = st.checkbox("ยืนยันราคา Spot MT5", value=False, key="hybrid_confirm")
 
-if exec_mode.startswith("กรอกเช็กมือ"):
-    mc1, mc2, mc3 = st.columns(3)
-    manual_side = mc1.selectbox("ฝั่งที่จะเข้า (ตามหน้าจอ MT5)", ["BUY", "SELL"])
-    mt5_atr = mc2.number_input("ATR บนกราฟ M15/M5 ของ MT5 ($/oz)", min_value=0.20, value=4.00, step=0.10, format="%.2f")
-    active_setup_name = "Manual MT5 Trigger"
-    active_side = manual_side
+st.caption(
+    f"Basis (Spot MT5 − LTF แอป): `{spot_entry - float(ev['Close']):+.2f}` | "
+    f"ทุนที่คำนวณ: `${account_usd:,.0f}` | Spread ปัจจุบัน (ปรับใน Sidebar): `${spread_usd:.2f}`"
+)
+
+if side_choice == "ตามสัญญาณระบบ (แนะนำ)":
+    active_side = auto_side
+    active_setup_name = auto_setup
+else:
+    active_side = "BUY" if "BUY" in side_choice else "SELL"
+    active_setup_name = "Manual Override"
+
+if use_broker_atr:
     active_sl_dist = float(mt5_atr * sl_mult)
     active_tp_dist = float(active_sl_dist * target_rr)
-    mc3.info(f"SL `${active_sl_dist:.2f}` | TP `${active_tp_dist:.2f}` (1:{target_rr:.2f})")
+    atr_src_txt = f"MT5 ATR `${mt5_atr:.2f}` × `{sl_mult:.2f}`"
 else:
-    active_setup_name = str(ev["Setup"])
-    active_side = str(ev["Side"])
     active_sl_dist = float(ev["SL_Dist"]) if not np.isnan(ev["SL_Dist"]) else float(ev["ATR"] * sl_mult)
     active_tp_dist = float(ev["TP_Dist"]) if not np.isnan(ev["TP_Dist"]) else float(active_sl_dist * target_rr)
+    atr_src_txt = f"App LTF (`{ltf_interval}`)"
 
 target_risk_usd = account_usd * (risk_pct / 100.0) * guard_mult
 safe_lot, actual_risk_usd, actual_risk_pct, min_risk_usd, min_risk_pct, eff_cap_pct = calc_safe_lot(
@@ -836,17 +812,14 @@ est_cost_usd = safe_lot * round_trip_cost * contract_mult
 eff_rr = (active_tp_dist / active_sl_dist) if active_sl_dist > 0 else 0.0
 
 if active_side == "BUY":
-    sl_price = spot_entry - active_sl_dist
-    tp_price = spot_entry + active_tp_dist
+    sl_price, tp_price = spot_entry - active_sl_dist, spot_entry + active_tp_dist
 elif active_side == "SELL":
-    sl_price = spot_entry + active_sl_dist
-    tp_price = spot_entry - active_tp_dist
+    sl_price, tp_price = spot_entry + active_sl_dist, spot_entry - active_tp_dist
 else:
     sl_price, tp_price = None, None
 
-# ตรวจสอบ Guard และเงื่อนไขทั้งหมด
-reasons_skip = []
-reasons_wait = []
+# ตรวจสอบเงื่อนไขและ Guard
+reasons_skip, reasons_wait = [], []
 daily_loss_limit_usd = account_usd * (daily_loss_limit_pct / 100.0)
 
 if today_cnt >= max_trades_day:
@@ -854,7 +827,7 @@ if today_cnt >= max_trades_day:
 if today_pnl <= -daily_loss_limit_usd:
     reasons_skip.append(f"ชน Daily Loss Limit วันนี้แล้ว (${today_pnl:.2f} ≤ -${daily_loss_limit_usd:.2f})")
 if today_consec >= max_consec_losses:
-    reasons_skip.append(f"แพ้ติดกันวันนี้ {today_consec} ไม้ (ครบเกณฑ์พักเทรดกัน Revenge Trade)")
+    reasons_skip.append(f"แพ้ติดกันวันนี้ {today_consec} ไม้ (พักเทรดกัน Revenge Trade)")
 if guard_mult <= 0:
     reasons_skip.append("Guard Mult = 0.00x (Risk Guard สั่งพักเทรด)")
 if not np.isnan(h1_atr_pct) and h1_atr_pct > atr_pct_cap:
@@ -863,14 +836,21 @@ if spread_usd > max_spread_usd:
     reasons_skip.append(f"Spread ถ่างเกินเกณฑ์ (${spread_usd:.2f} > ${max_spread_usd:.2f})")
 if active_sl_dist > 0 and guard_mult > 0 and safe_lot < 0.01:
     reasons_skip.append(
-        f"SL ${active_sl_dist:.2f} กว้างเกินทุน ${account_usd:,.0f}: ขั้นต่ำ 0.01 lot เสี่ยง "
-        f"${min_risk_usd:.2f} ({min_risk_pct:.2f}% > เพดาน {eff_cap_pct:.2f}%) — แนะนำบัญชี Cent หรือรอแท่งแคบลง"
+        f"SL ${active_sl_dist:.2f} ({atr_src_txt}) กว้างเกินทุน ${account_usd:,.0f}: ขั้นต่ำ 0.01 lot "
+        f"เสี่ยง ${min_risk_usd:.2f} ({min_risk_pct:.2f}% > เพดาน {eff_cap_pct:.2f}%)"
     )
 
+# บล็อกฝั่งสวน H1 Bias แม้กดเลือกฝั่งเอง
+if side_choice != "ตามสัญญาณระบบ (แนะนำ)" and require_h1_bias and active_side in ("BUY", "SELL"):
+    if (h1_dir == "BULL" and active_side == "SELL") or (h1_dir == "BEAR" and active_side == "BUY"):
+        reasons_skip.append(f"สวนทิศ H1 Bias (เลือก {active_side} แต่ H1 เป็น {h1_dir})")
+    elif h1_dir == "NEUTRAL":
+        reasons_wait.append("H1 Bias ยังเป็นกลาง (NEUTRAL) — รอเลือกทางชัดเจน")
+
 if not active_side:
-    reasons_wait.append(f"แท่ง {eval_ts.strftime('%H:%M')} ยังไม่เข้าเงื่อนไข Setup ที่เปิดไว้")
-if (not use_mt5_csv) and lag_mins > tf_minutes * 3:
-    reasons_wait.append(f"ข้อมูล Yahoo ดีเลย์ ~{lag_mins:.0f} นาที (ตลาดอาจปิดเสาร์–อาทิตย์ หรือควรเช็กแท่งสดบน MT5)")
+    reasons_wait.append(f"แท่ง {eval_ts.strftime('%H:%M')} ยังไม่เข้าเงื่อนไข Setup ที่เปิดไว้ (ดูแท็บ 1)")
+if (not use_mt5_csv) and lag_mins > 90:
+    reasons_wait.append(f"ข้อมูล Yahoo เก่า ~{lag_mins:.0f} นาที (ตลาดอาจปิด หรือควรอัปโหลด MT5 CSV)")
 if use_meta_filter:
     if meta_error:
         reasons_wait.append(f"XGBoost H1 รันไม่สำเร็จ: {meta_error}")
@@ -880,29 +860,25 @@ if use_meta_filter:
         reasons_wait.append(f"XGBoost H1 ต่ำกว่าเกณฑ์ ({last_meta_prob*100:.1f}% < {meta_thresh*100:.1f}%)")
 
 if guard_reasons:
-    st.info("H1 Risk Guard Active: " + " | ".join(guard_reasons))
+    st.caption("ℹ️ H1 Risk Guard: " + " | ".join(guard_reasons))
+if (not use_mt5_csv) and max(tf_minutes * 2, 20) < lag_mins <= 90:
+    st.caption(f"⏱️ ข้อมูล Yahoo ดีเลย์ราว {lag_mins:.0f} นาที — ใช้ฝั่งเป็นแนวโน้มและตรวจแท่งปิดจริงบน MT5 ก่อนกด")
 
 if reasons_skip:
     exec_status = "SKIP"
-    st.error("⛔ **SKIP — ห้าม/งดเข้าเทรดตอนนี้**")
-    for r in reasons_skip:
-        st.write(f"- {r}")
-    for r in reasons_wait:
-        st.write(f"- *(หมายเหตุเพิ่มเติม)* {r}")
+    render_banner("rgba(185, 28, 28, 0.16)", "#dc2626", "⛔ SKIP — ห้าม / งดเข้าเทรดตอนนี้", reasons_skip + [f"(เพิ่มเติม) {w}" for w in reasons_wait])
 elif reasons_wait:
     exec_status = "WAIT"
-    st.warning(f"🟡 **WAIT — ยังไม่มีจุดเข้า ({live_session_lbl})**")
-    for r in reasons_wait:
-        st.write(f"- {r}")
+    render_banner("rgba(217, 119, 6, 0.14)", "#d97706", f"🟡 WAIT — ยังไม่มีจุดเข้า ({live_session_lbl})", reasons_wait)
 else:
     exec_status = f"ENTRY {active_side}"
+    detail_txt = ev["Reason"] if active_setup_name != "Manual Override" else "โหมดเลือกฝั่งเอง (ตรง H1 Bias และผ่านความเสี่ยง)"
     if active_side == "BUY":
-        st.success(f"🟢 **ENTRY BUY — {active_setup_name}** ({ev['Reason'] if active_setup_name != 'Manual MT5 Trigger' else 'โหมดเช็กมือ'})")
+        render_banner("rgba(22, 163, 74, 0.14)", "#16a34a", f"🟢 ENTRY BUY — {active_setup_name}", [detail_txt])
     else:
-        st.error(f"🔴 **ENTRY SELL — {active_setup_name}** ({ev['Reason'] if active_setup_name != 'Manual MT5 Trigger' else 'โหมดเช็กมือ'})")
-    st.caption("โปรดเช็กปฏิทินข่าวสหรัฐฯ (เช่น CPI/NFP/FOMC/PPI 20:30 น.) เลี่ยงกดก่อน–หลังข่าว ±15 นาที")
+        render_banner("rgba(234, 88, 12, 0.15)", "#ea580c", f"🟠 ENTRY SELL — {active_setup_name}", [detail_txt])
     if not confirm_spot and not use_mt5_csv:
-        st.warning("นำราคา Spot XAUUSD ล่าสุดจาก MT5 มากรอกด้านบนแล้วติ๊กยืนยัน ก่อนส่งคำสั่งจริง")
+        st.warning("กรุณากรอกราคา Spot และ ATR สดจาก MT5 ด้านบน แล้วติ๊ก 'ยืนยันราคา Spot MT5' ก่อนส่งคำสั่ง")
 
 if exec_status.startswith("ENTRY") and active_side:
     p1, p2, p3, p4 = st.columns(4)
@@ -912,12 +888,22 @@ if exec_status.startswith("ENTRY") and active_side:
     p4.metric("Safe Lot", f"{safe_lot:.2f}", f"เสี่ยง {actual_risk_pct:.2f}% (${actual_risk_usd:.2f})", delta_color="off")
     st.code(
         f"ORDER: {active_side} XAUUSD | LOT: {safe_lot:.2f} | SETUP: {active_setup_name}\n"
-        f"ENTRY: {spot_entry:.2f}\n"
+        f"ENTRY: {spot_entry:.2f}  ({atr_src_txt})\n"
         f"SL:    {sl_price:.2f}  (-${actual_risk_usd:.2f} / -{actual_risk_pct:.2f}%)\n"
         f"TP:    {tp_price:.2f}  (+${tp_profit_usd:.2f} / R:R 1:{eff_rr:.2f})\n"
         f"EST COST (Spread+Slip): ~${est_cost_usd:.2f}",
         language="text",
     )
+elif h1_dir in ("BULL", "BEAR"):
+    plan_side = "BUY" if h1_dir == "BULL" else "SELL"
+    plan_sl = spot_entry - active_sl_dist if plan_side == "BUY" else spot_entry + active_sl_dist
+    plan_tp = spot_entry + active_tp_dist if plan_side == "BUY" else spot_entry - active_tp_dist
+    with st.expander(f"👁️ ดูราคา SL / TP / Lot เตรียมล่วงหน้าตาม H1 Bias ({plan_side} — ยังไม่ใช่สัญญาณเข้า)", expanded=False):
+        q1, q2, q3, q4 = st.columns(4)
+        q1.metric(f"Entry สมมติ ({plan_side})", f"{spot_entry:,.2f}")
+        q2.metric("SL เตรียมไว้", f"{plan_sl:,.2f}", f"ระยะ ${active_sl_dist:,.2f}", delta_color="off")
+        q3.metric("TP เตรียมไว้", f"{plan_tp:,.2f}", f"ระยะ ${active_tp_dist:,.2f}", delta_color="off")
+        q4.metric("Safe Lot", f"{safe_lot:.2f}", f"เสี่ยง {actual_risk_pct:.2f}% (${actual_risk_usd:.2f})" if safe_lot > 0 else "เกินเพดานเสี่ยง", delta_color="off")
 
 
 # =========================
@@ -945,16 +931,14 @@ with tab1:
         sl_v = float(ev[sl_col]) if not np.isnan(ev[sl_col]) else 0.0
         with col:
             if sd == "BUY":
-                st.success(f"**{title}**\n\n🟢 BUY | SL `${sl_v:.2f}`\n\n{ev[msg_col]}")
+                st.success(f"**{title}**\n\n🟢 BUY | SL แอป `${sl_v:.2f}`\n\n{ev[msg_col]}")
             elif sd == "SELL":
-                st.error(f"**{title}**\n\n🔴 SELL | SL `${sl_v:.2f}`\n\n{ev[msg_col]}")
+                st.warning(f"**{title}**\n\n🟠 SELL | SL แอป `${sl_v:.2f}`\n\n{ev[msg_col]}")
             else:
                 st.info(f"**{title}**\n\nรอสัญญาณ\n\n{ev[msg_col]}")
 
     st.markdown("#### กราฟระดับสำคัญที่ต้องเฝ้าบน MT5 (100 แท่งล่าสุด)")
-    chart_cols = ["Close", "EMA_Fast", "EMA_Slow", "Asian_High", "Asian_Low", "PreNY_High", "PreNY_Low"]
-    chart_df = sig_df[chart_cols].tail(100).copy()
-    st.line_chart(chart_df)
+    st.line_chart(sig_df[["Close", "EMA_Fast", "EMA_Slow", "Asian_High", "Asian_Low", "PreNY_High", "PreNY_Low"]].tail(100))
 
     lv1, lv2, lv3, lv4 = st.columns(4)
     lv1.metric("Asian High", "N/A" if np.isnan(ev["Asian_High"]) else f"{float(ev['Asian_High']):,.2f}")
@@ -1058,7 +1042,7 @@ with tab4:
     h1m3.metric("Sharpe*", f"{res_h1['sharpe']:.2f}")
     h1m4.metric("Win Rate", f"{res_h1['win_rate_pct']:.1f}%")
     h1m5.metric("PF", "inf" if np.isinf(res_h1["profit_factor"]) else f"{res_h1['profit_factor']:.2f}")
-    st.caption("*หมายเหตุ: ฟังก์ชัน Sharpe ใน `analytics.py` เดิมตั้งฐาน Annualize สำหรับแท่งรายวัน จึงอาจสูงเกินจริงเมื่อรันบนแท่ง H1")
+    st.caption("*ฟังก์ชัน Sharpe ใน analytics.py เดิมตั้งฐาน Annualize สำหรับแท่งรายวัน จึงอาจสูงเกินจริงเมื่อรันบนแท่ง H1")
     st.line_chart(res_h1["equity"])
 
     if st.button("รัน Stability Grid & Walk-Forward OOS (อาจใช้เวลาหลายวินาที)"):
@@ -1103,14 +1087,15 @@ with tab6:
     with st.form("journal_form", clear_on_submit=True):
         f1, f2, f3, f4 = st.columns(4)
         trade_date = f1.date_input("วันที่", value=now_bkk.date())
-        side = f2.selectbox("ฝั่ง", ["LONG", "SHORT"], index=1 if active_side == "SELL" else 0)
+        default_side_idx = 1 if (active_side == "SELL" or (not active_side and h1_dir == "BEAR")) else 0
+        side = f2.selectbox("ฝั่ง", ["LONG", "SHORT"], index=default_side_idx)
         entry_px = f3.number_input("ราคาเข้า", min_value=0.0, value=float(round(spot_entry, 2)), step=0.1)
         exit_px = f4.number_input("ราคาออก", min_value=0.0, value=float(round(spot_entry, 2)), step=0.1)
 
         f5, f6, f7 = st.columns(3)
         lots = f5.number_input("Lot", min_value=0.01, value=float(max(safe_lot, 0.01)), step=0.01)
         planned_sl = f6.number_input("SL ตามแผน ($/oz)", min_value=0.1, value=float(max(round(active_sl_dist, 2), 0.1)), step=0.1)
-        note = f7.text_input("หมายเหตุ / Setup", value=active_setup_name)
+        note = f7.text_input("หมายเหตุ / Setup", value=active_setup_name or "Day Trade")
 
         if st.form_submit_button("บันทึกลง SQLite"):
             diff = (exit_px - entry_px) if side == "LONG" else (entry_px - exit_px)
